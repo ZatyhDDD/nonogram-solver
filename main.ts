@@ -1017,7 +1017,7 @@ function luby(i) {
 function solvePuzzle(pz, searchBudget) {
   const base = { grid: new Int8Array(pz.W * pz.H), unknowns: pz.W * pz.H };
   if (!propagate(pz, base, null)) return base;
-  pz.budget = pz.work + Math.floor(searchBudget * 0.08);
+  pz.budget = pz.work + Math.floor(searchBudget * 0.14);
   let r = 'progress';
   while (r === 'progress' && base.unknowns > 0 && pz.work <= pz.budget) {
     r = probeCells(pz, base, 400);
@@ -1026,13 +1026,13 @@ function solvePuzzle(pz, searchBudget) {
   if (base.unknowns === 0) return base;
   const budgetEnd = pz.work + searchBudget;
   // Phase B: BP-guided decimation search.
-  pz.budget = pz.work + Math.floor(searchBudget * 0.88);
+  pz.budget = pz.work + Math.floor(searchBudget * 0.72);
   pz.budgetOut = false;
   const bpSolved = bpSearch(pz, { grid: Int8Array.from(base.grid), unknowns: base.unknowns });
   if (DEBUG) console.error(`  phaseB bp solved=${!!bpSolved} work=${pz.work}`);
   if (bpSolved) return bpSolved;
   // Phase B2: min-conflicts repair from a BP rounding.
-  pz.budget = Math.min(budgetEnd, pz.work + Math.floor(searchBudget * 0.07));
+  pz.budget = Math.min(budgetEnd, pz.work + Math.floor(searchBudget * 0.05));
   pz.budgetOut = false;
   const repaired = repairSearch(pz, { grid: Int8Array.from(base.grid), unknowns: base.unknowns });
   if (DEBUG) console.error(`  phaseB2 repair solved=${!!repaired} work=${pz.work} budgetOut=${pz.budgetOut}`);
@@ -1043,7 +1043,7 @@ function solvePuzzle(pz, searchBudget) {
   const open = [];
   for (let i = 0; i < base.grid.length; i++) if (base.grid[i] === 0) open.push(i);
   let best = base;
-  const baseSeed = (pz.W * 1000003 + pz.H * 9176 + open.length * 131) >>> 0;
+  const baseSeed = (pz.W * 1000003 + pz.H * 9176 + open.length * 131 + (pz.seedSalt || 0)) >>> 0;
   for (let attempt = 0; pz.work <= pz.budget; attempt++) {
     pz.rngState = (baseSeed + attempt * 2654435761) >>> 0;
     pz.noise = attempt === 0 ? 0 : Math.min(1.2, 0.15 * attempt);
@@ -1101,7 +1101,7 @@ const puzzles = ids.map((id) => {
 // budget rollover: each gets a front-loaded share of what remains, and
 // whatever it does not use rolls to the next. Unsolved puzzles then get a
 // second pass with the leftover and noise-perturbed BP restarts.
-const TOTAL_BUDGET = 3200000;
+const TOTAL_BUDGET = 3800000;
 const totalArea = puzzles.reduce((a, p) => a + p.pz.W * p.pz.H, 0);
 const results = new Map();
 let totalWork = 0;
@@ -1124,6 +1124,9 @@ let totalWork = 0;
     for (const { id, pz } of unsolved) {
       const area = pz.W * pz.H;
       pz.rngState = (pz.W * 7919 + pz.H * 104729 + 55555) >>> 0;
+      pz.bpNoise = 1.5;
+      pz.bpDamp = 0.5;
+      pz.seedSalt = 987654321;
       const share = Math.min(remaining, Math.floor((remaining * area * 1.3) / remArea2) + 8000);
       const before = pz.work;
       const st = solvePuzzle(pz, share);
