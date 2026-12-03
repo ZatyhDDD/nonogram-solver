@@ -791,6 +791,50 @@ function runBP(pz, st, LR, LC, maxRounds) {
   return beliefs;
 }
 
+
+// Finisher for small residual subproblems: cell branching with
+// contradiction probing at every node. Returns a solved state, 'contra'
+// when the subtree is exhausted (prune), or null when inconclusive
+// (node/work cap hit; caller falls back to normal BP branching).
+function finishSmall(pz, rootSt, beliefs, workCap) {
+  const { W, H } = pz;
+  const capEnd = Math.min(pz.budget, pz.work + workCap);
+  const stack = [{ st: { grid: Int8Array.from(rootSt.grid), unknowns: rootSt.unknowns }, stage: 0, idx: -1, v1: 1 }];
+  let nodes = 0;
+  while (stack.length > 0) {
+    if (pz.work > pz.budget) { pz.budgetOut = true; return null; }
+    if (pz.work > capEnd || nodes > 600) return null;
+    const fr = stack[stack.length - 1];
+    if (fr.stage === 0) {
+      nodes++;
+      const pr = probeCells(pz, fr.st, 300);
+      if (pr === 'contra') { stack.pop(); continue; }
+      if (fr.st.unknowns === 0) return fr.st;
+      const { rowU, colU } = lineUnknowns(pz, fr.st.grid);
+      let best = -1, bestKey = Infinity;
+      for (let i = 0; i < fr.st.grid.length; i++) {
+        if (fr.st.grid[i] !== 0) continue;
+        const k = rowU[(i / W) | 0] * colU[i % W];
+        if (k < bestKey) { bestKey = k; best = i; }
+      }
+      fr.idx = best;
+      fr.v1 = beliefs && beliefs[best] < 0 ? 2 : 1;
+      fr.stage = 1;
+      const st2 = { grid: Int8Array.from(fr.st.grid), unknowns: fr.st.unknowns - 1 };
+      st2.grid[best] = fr.v1;
+      if (propagate(pz, st2, [((best / W) | 0), H + (best % W)])) stack.push({ st: st2, stage: 0, idx: -1, v1: 1 });
+    } else if (fr.stage === 1) {
+      fr.stage = 2;
+      const st2 = { grid: Int8Array.from(fr.st.grid), unknowns: fr.st.unknowns - 1 };
+      st2.grid[fr.idx] = fr.v1 === 1 ? 2 : 1;
+      if (propagate(pz, st2, [((fr.idx / W) | 0), H + (fr.idx % W)])) stack.push({ st: st2, stage: 0, idx: -1, v1: 1 });
+    } else {
+      stack.pop();
+    }
+  }
+  return 'contra';
+}
+
 // BP-guided decimation search with complete backtracking over confident
 // batches: branch f fixes batch[0..f-1] to their BP values and flips
 // batch[f]; f == batch.length fixes the whole batch (tried first).
@@ -812,11 +856,44 @@ function bpSearch(pz, rootSt) {
         if (stack.length === 0) return fr.st;
         continue;
       }
-      const beliefs = runBP(pz, fr.st, fr.LR, fr.LC, pz.bpRounds);
+      const depth0 = stack.length - 1;
+      if (fr.st.unknowns <= 500) {
+        const fin = finishSmall(pz, fr.st, null, 120000);
+        if (fin === 'contra') {
+          stack.pop(); childOk = false; childSt = null;
+          if (stack.length === 0) return null;
+          continue;
+        }
+        if (fin) {
+          stack.pop(); childOk = true; childSt = fin;
+          if (stack.length === 0) return fin;
+          continue;
+        }
+        if (pz.work > pz.budget) { pz.budgetOut = true; return null; }
+      }
+      const beliefs = runBP(pz, fr.st, fr.LR, fr.LC, depth0 === 0 ? pz.bpRounds : 12);
       if (beliefs === null) {
         stack.pop(); childOk = false; childSt = null;
         if (stack.length === 0) return null;
         continue;
+      }
+      // Contradiction probing on the most uncertain cells (shallow nodes
+      // only): forces cells BP cannot decide and prunes wrong subtrees
+      // before batch branching commits to them.
+      const depth = stack.length - 1;
+      if (depth <= 8 && fr.st.unknowns > 0) {
+        const pr = probeCells(pz, fr.st, depth === 0 ? 300 : 120);
+        if (pr === 'contra') {
+          stack.pop(); childOk = false; childSt = null;
+          if (stack.length === 0) return null;
+          continue;
+        }
+        if (pr === 'solved' || fr.st.unknowns === 0) {
+          stack.pop(); childOk = true; childSt = fr.st;
+          if (stack.length === 0) return fr.st;
+          continue;
+        }
+        if (pz.work > pz.budget) { pz.budgetOut = true; return null; }
       }
       const conf = [];
       let bestIdx = -1, bestAbs = -1;
@@ -826,10 +903,15 @@ function bpSearch(pz, rootSt) {
         if (ab > bestAbs) { bestAbs = ab; bestIdx = i; }
         if (ab >= pz.bpT) conf.push({ idx: i, val: beliefs[i] > 0 ? 1 : 2, ab });
       }
-      conf.sort((a, b) => a.ab - b.ab);
-      fr.batch = conf.length > 0 ? conf.slice(0, pz.bpBatch) : [{ idx: bestIdx, val: beliefs[bestIdx] > 0 ? 1 : 2, ab: bestAbs }];
+      conf.sort((a, b) => b.ab - a.ab);
+      // Adaptive batch: large when BP is broadly confident (easy region),
+      // small near the phase transition so a wrong fix is recovered by a
+      // shallow flip instead of a deep subtree. Batch is most-confident
+      // first; flip branches try the least confident of the batch first.
+      const K = conf.length > 400 ? 120 : conf.length > 120 ? 40 : Math.min(12, conf.length);
+      fr.batch = conf.length > 0 ? conf.slice(0, K) : [{ idx: bestIdx, val: beliefs[bestIdx] > 0 ? 1 : 2, ab: bestAbs }];
       fr.order = [fr.batch.length];
-      for (let f = 0; f < fr.batch.length; f++) fr.order.push(f);
+      for (let f = fr.batch.length - 1; f >= 0; f--) fr.order.push(f);
       fr.bi = 0;
       if (!pushBPChild(pz, stack, fr)) {
         stack.pop(); childOk = false; childSt = null;
@@ -867,6 +949,15 @@ function pushBPChild(pz, stack, fr) {
       if (!setCell(pz, st2, b.idx, b.val === 1 ? 2 : 1, seeds)) ok = false;
     }
     if (ok) ok = propagate(pz, st2, seeds);
+    if (ok && st2.unknowns > 0 && st2.unknowns <= 500) {
+      const fin = finishSmall(pz, st2, null, 80000);
+      if (fin === 'contra') ok = false;
+      else if (fin) {
+        stack.push({ st: fin, LR: Float64Array.from(fr.LR), LC: Float64Array.from(fr.LC), batch: null, order: null, bi: 0 });
+        return true;
+      }
+      if (pz.work > pz.budget) { pz.budgetOut = true; return false; }
+    }
     if (ok && pz.bpProbeCells && st2.unknowns > 0) {
       const pr = probeCells(pz, st2, 150);
       if (pr === 'contra') ok = false;
